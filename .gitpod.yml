@@ -1,0 +1,225 @@
+# Gitpod configuration for building postmarketOS for Samsung Galaxy Tab A 7.0 (gtaxlwifi)
+# with custom kernel from alessandro-fontana/linux-exynos7870
+#
+# Usage:
+# 1. Push this file to your GitHub repo
+# 2. Open https://gitpod.io/#github.com/YOUR_USERNAME/YOUR_REPO
+# 3. Wait for workspace to start (auto-runs init & build)
+# 4. Artifacts will be in /workspace/pmbootstrap/packages/edge/ and /workspace/pmbootstrap/cache/export/
+
+# Prebuild image to speed up workspace startup
+image:
+  file: .gitpod.Dockerfile
+
+# Workspace configuration
+vscode:
+  extensions:
+    - ms-vscode.remote-ssh
+    - ms-azuretools.vscode-docker
+
+# Port forwarding
+ports:
+  - port: 2222
+    onOpen: ignore
+  - port: 8080
+    onOpen: ignore
+
+# Tasks run automatically on workspace start
+tasks:
+  - name: Install dependencies
+    init: |
+      sudo apt-get update && sudo apt-get install -y \
+        git make gcc gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
+        binutils-aarch64-linux-gnu device-tree-compiler cpio gzip \
+        xz-utils mkbootimg python3 python3-pip qemu-user-binfmt \
+        binfmt-support curl jq expect
+
+  - name: Install pmbootstrap (latest from git)
+    init: |
+      git clone --depth 1 https://gitlab.postmarketos.org/postmarketOS/pmbootstrap.git /tmp/pmbootstrap
+      sudo pip3 install --break-system-packages /tmp/pmbootstrap
+
+  - name: Initialize pmbootstrap & build everything
+    command: |
+      set -e
+      cd /workspace
+
+      # Clean any previous runs
+      pmbootstrap shutdown 2>/dev/null || true
+      sudo rm -rf /workspace/pmbootstrap ~/.local/var/pmbootstrap 2>/dev/null || true
+      mkdir -p /workspace/pmbootstrap
+
+      # Config file - NO pmaports path (let pmbootstrap use default)
+      mkdir -p ~/.config
+      cat > ~/.config/pmbootstrap_v3.cfg <<'CFGEOF'
+[General]
+apkcache = /workspace/pmbootstrap/apkcache
+mirror = http://mirror.postmarketos.org
+device = samsung-gtaxlwifi
+vendor = samsung
+kernel = linux-samsung-gtaxlwifi
+no_fde = true
+ui = plasma-desktop
+systemd = true
+channel = edge
+CFGEOF
+
+      # Non-interactive init with all answers
+      pmbootstrap -c ~/.config/pmbootstrap_v3.cfg --details-to-stdout init <<'EOF'
+/workspace/pmbootstrap
+
+edge
+samsung-gtaxlwifi
+samsung
+linux-samsung-gtaxlwifi
+plasma-desktop
+y
+y
+n
+y
+EOF
+
+      # Wait for pmaports to be cloned
+      while [ ! -d "/workspace/pmbootstrap/pmaports" ]; do
+        echo "Waiting for pmaports to be cloned..."
+        sleep 5
+      done
+
+      # Find and backup original APKBUILD
+      APKBUILD_PATH=$(find "/workspace/pmbootstrap/pmaports" -name "APKBUILD" -path "*/kernel/*linux-samsung-gtaxlwifi*" | head -1)
+      if [ -z "$APKBUILD_PATH" ]; then
+        APKBUILD_PATH=$(find "/workspace/pmbootstrap/pmaports" -name "APKBUILD" -path "*linux-samsung-gtaxlwifi*" | head -1)
+      fi
+      if [ -z "$APKBUILD_PATH" ]; then
+        echo "ERROR: Could not find APKBUILD for linux-samsung-gtaxlwifi"
+        exit 1
+      fi
+      echo "Found APKBUILD at: $APKBUILD_PATH"
+      cp "$APKBUILD_PATH" "$APKBUILD_PATH.bak"
+
+      # Get latest commit from custom kernel repo
+      KERNEL_REPO="https://github.com/alessandro-fontana/linux-exynos7870"
+      KERNEL_BRANCH="gtaxlwifi/7.3"
+      LATEST_COMMIT=$(git ls-remote "$KERNEL_REPO" "refs/heads/$KERNEL_BRANCH" | cut -f1)
+      if [ -z "$LATEST_COMMIT" ]; then
+        echo "ERROR: Could not fetch latest commit from $KERNEL_REPO#$KERNEL_BRANCH"
+        exit 1
+      fi
+      echo "Latest commit: $LATEST_COMMIT"
+
+      # Determine kernel version
+      VERSION="7.3.0"
+
+      # Generate custom kernel APKBUILD
+      SOURCE="git+https://github.com/alessandro-fontana/linux-exynos7870#branch=gtaxlwifi/7.3"
+      cat > "$APKBUILD_PATH" <<APKEOF
+# Maintainer: GitHub Actions build for gtaxlwifi with custom kernel
+pkgname=linux-samsung-gtaxlwifi
+pkgver=7.3.0
+pkgrel=0
+pkgdesc="Linux kernel for Samsung Galaxy Tab A 7.0 (2016) - Exynos 7870 (custom: alessandro-fontana/linux-exynos7870)"
+url="https://github.com/alessandro-fontana/linux-exynos7870"
+arch="aarch64"
+license="GPL-2.0-only"
+depends=""
+makedepends="linux-headers dtc"
+options="!check !strip"
+source="git+https://github.com/alessandro-fontana/linux-exynos7870#branch=gtaxlwifi/7.3"
+subpackages="\$pkgname-dev \$pkgname-doc"
+_commit="$(git ls-remote https://github.com/alessandro-fontana/linux-exynos7870 refs/heads/gtaxlwifi/7.3 | cut -f1)"
+_config="gtaxlwifi_defconfig"
+
+build() {
+    cd "\${srcdir}/\${pkgname}"
+
+    # Apply any patches from pmaports
+    for patch in \${source[@]}; do
+        case \$patch in
+            *.patch)
+                msg "Applying patch \$patch"
+                patch -p1 < "\${srcdir}/\${patch}"
+                ;;
+        esac
+    done
+
+    # Use the defconfig
+    make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \${_config}
+
+    # Build kernel
+    make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j\$(nproc) Image.gz dtbs
+}
+
+package() {
+    cd "\${srcdir}/\${pkgname}"
+
+    # Install kernel image
+    install -Dm644 arch/arm64/boot/Image.gz "\${pkgdir}/boot/Image.gz"
+
+    # Install DTBs
+    install -d "\${pkgdir}/boot/dtbs"
+    find arch/arm64/boot/dts -name "*.dtb" -exec install -m644 {} "\${pkgdir}/boot/dtbs/" \;
+
+    # Install modules
+    make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- INSTALL_MOD_PATH="\${pkgdir}" modules_install
+
+    # Remove build and source links
+    rm -f "\${pkgdir}/lib/modules/\$(make -s kernelrelease)/build"
+    rm -f "\${pkgdir}/lib/modules/\$(make -s kernelrelease)/source"
+}
+APKEOF
+
+      echo "Generated custom APKBUILD"
+
+      # Build kernel package (skip checksum for git source)
+      echo "Building kernel package..."
+      pmbootstrap -w /workspace/pmbootstrap -c ~/.config/pmbootstrap_v3.cfg --details-to-stdout build --force linux-samsung-gtaxlwifi
+
+      # Build device package
+      echo "Building device package..."
+      pmbootstrap build device-samsung-gtaxlwifi --force
+
+      # Build fb-refresher package
+      pmbootstrap build fb-refresher --force
+
+      # Create installation image (recovery ZIP) with plasma-desktop + fb-refresher
+      pmbootstrap install --android-recovery-zip --recovery-install-partition=system --add fb-refresher
+
+      # Export artifacts
+      pmbootstrap export
+
+      # Copy artifacts to workspace for easy download
+      mkdir -p /workspace/artifacts
+      cp -r /workspace/pmbootstrap/cache/export/* /workspace/artifacts/ 2>/dev/null || true
+
+      echo ""
+      echo "============================================"
+      echo "BUILD COMPLETE!"
+      echo "============================================"
+      echo "Artifacts available in /workspace/artifacts/"
+      ls -la /workspace/artifacts/ 2>/dev/null || echo "No artifacts found"
+
+  - name: Keep workspace alive (for manual inspection)
+    command: |
+      echo "Build complete. Workspace will stay alive for 30 minutes."
+      echo "You can now:"
+      echo "  - Download artifacts from /workspace/artifacts/"
+      echo "  - Run additional pmbootstrap commands"
+      echo "  - Inspect logs in /workspace/pmbootstrap/log.txt"
+      sleep 1800
+
+# Gitpod configuration
+github:
+  prebuilds:
+    master: true
+    branches: true
+    pullRequests: true
+    pullRequestsFromForks: true
+    addCheck: true
+    addComment: true
+    addBadge: true
+
+# VS Code settings
+vscode:
+  settings:
+    terminal.integrated.defaultProfile.linux: bash
+    files.autoSave: afterDelay
